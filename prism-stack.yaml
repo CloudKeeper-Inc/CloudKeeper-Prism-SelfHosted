@@ -489,6 +489,31 @@ Resources:
   # ===========================================================================
   # RDS AURORA
   # ===========================================================================
+
+  PrismJwtSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: prism/jwt-secret
+      Description: Signing key for Prism JWTs
+      GenerateSecretString:
+        PasswordLength: 64
+        ExcludePunctuation: true
+      Tags:
+        - Key: Name
+          Value: prism-jwt-secret
+
+  PrismProxySharedSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: prism/proxy-shared-secret
+      Description: Shared secret prism-proxy presents on backend SSO-login hand-offs
+      GenerateSecretString:
+        PasswordLength: 64
+        ExcludePunctuation: true
+      Tags:
+        - Key: Name
+          Value: prism-proxy-shared-secret
+
   DBSubnetGroup:
     Type: AWS::RDS::DBSubnetGroup
     Properties:
@@ -508,7 +533,7 @@ Resources:
     Properties:
       DBClusterIdentifier: prism-aurora-cluster
       Engine: aurora-mysql
-      EngineVersion: '8.0.mysql_aurora.3.04.1'
+      EngineVersion: '8.0.mysql_aurora.3.12.0'
       DatabaseName: prism
       MasterUsername: admin
       ManageMasterUserPassword: true
@@ -841,7 +866,7 @@ Resources:
       ClusterName: prism-cluster
       ClusterSettings:
         - Name: containerInsights
-          Value: enhanced
+          Value: disabled
       CapacityProviders:
         - FARGATE
         - FARGATE_SPOT
@@ -880,6 +905,8 @@ Resources:
                   - secretsmanager:GetSecretValue
                 Resource:
                   - !Ref KeycloakAdminSecret
+                  - !Ref PrismJwtSecret
+                  - !Ref PrismProxySharedSecret
                   # Wildcard for RDS managed secrets to avoid circular dependency
                   - !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:rds!*'
         - PolicyName: CloudWatchLogs
@@ -1126,8 +1153,6 @@ Resources:
               Value: !Sub '${AppName}Provider'
             - Name: AWS_SWITCH_ROLE_NAME
               Value: !Ref AWSSwitchRoleName
-            - Name: JWT_SECRET
-              Value: cloudkeeperprism
             - Name: SCIM_BASE_URL
               Value: http://scim:9090
             - Name: OPS_SERVICE_URL
@@ -1135,6 +1160,10 @@ Resources:
             - Name: JIT_PORTAL_BASE_URL
               Value: !Sub 'https://jit.${BaseDomain}'
           Secrets:
+            - Name: JWT_SECRET
+              ValueFrom: !Ref PrismJwtSecret
+            - Name: PROXY_SHARED_SECRET
+              ValueFrom: !Ref PrismProxySharedSecret
             - Name: DB_USERNAME
               ValueFrom: !Sub '${AuroraCluster.MasterUserSecret.SecretArn}:username::'
             - Name: DB_PASSWORD
@@ -1190,6 +1219,8 @@ Resources:
             - Name: DB_NAME
               Value: prism
           Secrets:
+            - Name: PROXY_SHARED_SECRET
+              ValueFrom: !Ref PrismProxySharedSecret
             - Name: DB_USER
               ValueFrom: !Sub '${AuroraCluster.MasterUserSecret.SecretArn}:username::'
             - Name: DB_PASSWORD
@@ -1441,6 +1472,9 @@ Resources:
       - BackendListenerRule
       - AuroraInstance
       - KeycloakService
+      # Service Connect clients only resolve endpoints that were already registered
+      # when the task started; backend calls scim:9090 (SCIM_BASE_URL).
+      - ScimService
     Properties:
       ServiceName: backend-service
       Cluster: !Ref ECSCluster
@@ -1485,6 +1519,9 @@ Resources:
       - ProxyListener
       - AuroraInstance
       - KeycloakService
+      # Service Connect clients only resolve endpoints that were already registered
+      # when the task started; proxy calls backend:8090 and backend-admin:8091.
+      - BackendService
     Properties:
       ServiceName: proxy-service
       Cluster: !Ref ECSCluster
@@ -1560,6 +1597,9 @@ Resources:
       - CLIBrokerListenerRule
       - AuroraInstance
       - KeycloakService
+      # Service Connect clients only resolve endpoints that were already registered
+      # when the task started; cli-broker calls backend-admin:8091 (BACKEND_ADMIN_URL).
+      - BackendService
     Properties:
       ServiceName: cli-broker-service
       Cluster: !Ref ECSCluster
