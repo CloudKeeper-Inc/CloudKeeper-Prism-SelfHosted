@@ -514,6 +514,18 @@ Resources:
         - Key: Name
           Value: prism-proxy-shared-secret
 
+  PrismProxySessionSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: prism/proxy-session-secret
+      Description: Key material prism-proxy derives its session-cookie and role-grant keys from
+      GenerateSecretString:
+        PasswordLength: 64
+        ExcludePunctuation: true
+      Tags:
+        - Key: Name
+          Value: prism-proxy-session-secret
+
   DBSubnetGroup:
     Type: AWS::RDS::DBSubnetGroup
     Properties:
@@ -907,6 +919,7 @@ Resources:
                   - !Ref KeycloakAdminSecret
                   - !Ref PrismJwtSecret
                   - !Ref PrismProxySharedSecret
+                  - !Ref PrismProxySessionSecret
                   # Wildcard for RDS managed secrets to avoid circular dependency
                   - !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:rds!*'
         - PolicyName: CloudWatchLogs
@@ -1221,6 +1234,8 @@ Resources:
           Secrets:
             - Name: PROXY_SHARED_SECRET
               ValueFrom: !Ref PrismProxySharedSecret
+            - Name: SESSION_SECRET
+              ValueFrom: !Ref PrismProxySessionSecret
             - Name: DB_USER
               ValueFrom: !Sub '${AuroraCluster.MasterUserSecret.SecretArn}:username::'
             - Name: DB_PASSWORD
