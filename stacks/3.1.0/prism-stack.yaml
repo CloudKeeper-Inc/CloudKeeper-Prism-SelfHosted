@@ -41,6 +41,13 @@ Parameters:
     NoEcho: true
     MinLength: 8
 
+  PrismVersion:
+    Type: String
+    Description: 'Prism release to run. Sets all six image tags and the version shown in the console. Release notes: https://docs.prism.cloudkeeper.com/releases'
+    Default: '3.1.0'
+    AllowedPattern: '^[0-9]+\.[0-9]+\.[0-9]+$'
+    ConstraintDescription: 'Must be a release version such as 3.1.0'
+
 # =============================================================================
 # MAPPINGS
 # =============================================================================
@@ -944,21 +951,33 @@ Resources:
             Principal:
               Service: ecs-tasks.amazonaws.com
             Action: sts:AssumeRole
-      ManagedPolicyArns:
-        - arn:aws:iam::aws:policy/IAMFullAccess
-        - arn:aws:iam::aws:policy/IAMAccessAnalyzerFullAccess
+      # Least privilege: only the calls the backend makes with its OWN credentials.
+      # Everything it does inside managed accounts (IAM roles, SAML providers,
+      # Security Hub, CloudTrail, StackSets, ...) runs on the switch role it
+      # assumes there, so those permissions belong on that role, not here.
       Policies:
-        - PolicyName: ECSExec
+        - PolicyName: ManagedPolicyCatalogRead
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
+              # AWSService.ListManagedPolicies (Scope=AWS). No resource-level support.
               - Effect: Allow
-                Action:
-                  - ssmmessages:CreateControlChannel
-                  - ssmmessages:CreateDataChannel
-                  - ssmmessages:OpenControlChannel
-                  - ssmmessages:OpenDataChannel
+                Action: iam:ListPolicies
                 Resource: '*'
+              # AWSService.GetManagedPolicy
+              - Effect: Allow
+                Action: iam:GetPolicy
+                Resource: 'arn:aws:iam::aws:policy/*'
+        - PolicyName: PolicyValidation
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # AWSService.ValidateIAMPolicy. No resource-level support.
+              - Effect: Allow
+                Action: access-analyzer:ValidatePolicy
+                Resource: '*'
+        # Role names are partly user-entered (management account role), so the
+        # resource cannot be pinned by name.
         - PolicyName: CrossAccountAssumeRole
           PolicyDocument:
             Version: '2012-10-17'
@@ -967,19 +986,21 @@ Resources:
                 Action:
                   - sts:AssumeRole
                 Resource: '*'
+        # S3ExportService. Region is resolved with HeadBucket, which needs no grant.
+        # The export bucket may be in this account, so no account restriction here.
         - PolicyName: S3LogExport
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
-              - Effect: Allow
-                Action:
-                  - s3:GetBucketLocation
-                Resource: '*'
-              - Effect: Allow
-                Action:
-                  - s3:PutObject
-                  - s3:DeleteObject
-                Resource: '*'
+              - Sid: ExportLogs
+                Effect: Allow
+                Action: s3:PutObject
+                Resource: 'arn:aws:s3:::*/*'
+              # TestConnection deletes only its own test object.
+              - Sid: DeleteConnectionTestObject
+                Effect: Allow
+                Action: s3:DeleteObject
+                Resource: 'arn:aws:s3:::*/*test-connection/test-*.json'
 
   # ===========================================================================
   # ECS TASK DEFINITIONS
@@ -999,7 +1020,7 @@ Resources:
         OperatingSystemFamily: LINUX
       ContainerDefinitions:
         - Name: frontend
-          Image: cloudkeeperinc/prism-fe:2.0.0
+          Image: !Sub 'cloudkeeperinc/prism-fe:${PrismVersion}'
           Essential: true
           PortMappings:
             - ContainerPort: 80
@@ -1012,6 +1033,8 @@ Resources:
               Value: !Ref BaseDomain
             - Name: REACT_APP_KEYCLOAK_DOMAIN
               Value: !Sub 'login.${BaseDomain}'
+            - Name: PRISM_VERSION
+              Value: !Ref PrismVersion
           LogConfiguration:
             LogDriver: awslogs
             Options:
@@ -1043,7 +1066,7 @@ Resources:
         OperatingSystemFamily: LINUX
       ContainerDefinitions:
         - Name: keycloak
-          Image: cloudkeeperinc/prism-keywrap:2.0.0
+          Image: !Sub 'cloudkeeperinc/prism-keywrap:${PrismVersion}'
           Essential: true
           Command:
             - start
@@ -1122,7 +1145,7 @@ Resources:
         OperatingSystemFamily: LINUX
       ContainerDefinitions:
         - Name: backend
-          Image: cloudkeeperinc/prism-be:2.0.0
+          Image: !Sub 'cloudkeeperinc/prism-be:${PrismVersion}'
           Essential: true
           PortMappings:
             - ContainerPort: 8090
@@ -1216,7 +1239,7 @@ Resources:
         OperatingSystemFamily: LINUX
       ContainerDefinitions:
         - Name: keywrap-proxy
-          Image: cloudkeeperinc/prism-proxy:2.0.0
+          Image: !Sub 'cloudkeeperinc/prism-proxy:${PrismVersion}'
           Essential: true
           PortMappings:
             - ContainerPort: 8060
@@ -1275,7 +1298,7 @@ Resources:
         OperatingSystemFamily: LINUX
       ContainerDefinitions:
         - Name: ckauth-scim
-          Image: cloudkeeperinc/prism-scim:2.0.0
+          Image: !Sub 'cloudkeeperinc/prism-scim:${PrismVersion}'
           Essential: true
           PortMappings:
             - ContainerPort: 8070
@@ -1347,7 +1370,7 @@ Resources:
         OperatingSystemFamily: LINUX
       ContainerDefinitions:
         - Name: cli-broker
-          Image: cloudkeeperinc/prism-cli-broker:2.0.0
+          Image: !Sub 'cloudkeeperinc/prism-cli-broker:${PrismVersion}'
           Essential: true
           PortMappings:
             - ContainerPort: 8080
@@ -1453,6 +1476,9 @@ Resources:
       TaskDefinition: !Ref KeycloakTaskDefinition
       DesiredCount: 1
       LaunchType: FARGATE
+      # A Keycloak upgrade migrates its database on first start, which can outlast the
+      # health checks: give it 10 minutes, and never roll back in the middle of it.
+      HealthCheckGracePeriodSeconds: 600
       NetworkConfiguration:
         AwsvpcConfiguration:
           AssignPublicIp: DISABLED
@@ -1470,7 +1496,7 @@ Resources:
         MinimumHealthyPercent: 100
         DeploymentCircuitBreaker:
           Enable: true
-          Rollback: true
+          Rollback: false
       # Keycloak Service Connect enabled - other services need to discover it
       ServiceConnectConfiguration:
         Enabled: true
