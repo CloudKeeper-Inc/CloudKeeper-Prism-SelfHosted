@@ -44,9 +44,15 @@ Parameters:
   PrismVersion:
     Type: String
     Description: 'Prism release to run. Sets all six image tags and the version shown in the console. Release notes: https://docs.prism.cloudkeeper.com/releases'
-    Default: '3.2.0'
+    Default: '3.3.0'
     AllowedPattern: '^[0-9]+\.[0-9]+\.[0-9]+$'
     ConstraintDescription: 'Must be a release version such as 3.1.0'
+
+  EnableUpgrader:
+    Type: String
+    Description: 'Adds the function that upgrades Prism from the console, and by itself unless an admin turns that off. Choose false only if your account does not allow it.'
+    Default: 'true'
+    AllowedValues: ['true', 'false']
 
 # =============================================================================
 # MAPPINGS
@@ -63,6 +69,12 @@ Mappings:
       CIDR: '10.0.10.0/24'
     PrivateSubnet2:
       CIDR: '10.0.11.0/24'
+
+# =============================================================================
+# CONDITIONS
+# =============================================================================
+Conditions:
+  UpgraderEnabled: !Equals [!Ref EnableUpgrader, 'true']
 
 # =============================================================================
 # RESOURCES
@@ -439,6 +451,29 @@ Resources:
       FromPort: 8080
       ToPort: 8080
       SourceSecurityGroupId: !Ref CliBrokerSecurityGroup
+
+  # Keycloak to Keycloak only: the old and new task share sign-in state (7800) and
+  # notice each other stopping (57800) while an upgrade replaces one with the other.
+  # Never add these ports to the load balancer or to any other source.
+  KeycloakClusterIngressJgroups:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref KeycloakSecurityGroup
+      Description: Keycloak cluster traffic between Keycloak tasks
+      IpProtocol: tcp
+      FromPort: 7800
+      ToPort: 7800
+      SourceSecurityGroupId: !Ref KeycloakSecurityGroup
+
+  KeycloakClusterIngressFdSock:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref KeycloakSecurityGroup
+      Description: Keycloak failure detection between Keycloak tasks
+      IpProtocol: tcp
+      FromPort: 57800
+      ToPort: 57800
+      SourceSecurityGroupId: !Ref KeycloakSecurityGroup
 
   ScimIngressFromBackend:
     Type: AWS::EC2::SecurityGroupIngress
@@ -993,6 +1028,644 @@ Resources:
                 Resource: 'arn:aws:s3:::*/*test-connection/test-*.json'
 
   # ===========================================================================
+  # UPGRADER
+  # Changes the version this stack runs and nothing else. Nothing in this section may
+  # refer to PrismVersion or the pins: the function would then update itself mid-upgrade.
+  # The code is copied from infrastructure/upgrader/index.js by embed.py.
+  # ===========================================================================
+  UpgraderRole:
+    Type: AWS::IAM::Role
+    Condition: UpgraderEnabled
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: UpgradePrism
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cloudformation:DescribeStacks
+                  - cloudformation:UpdateStack
+                Resource: !Ref AWS::StackId
+              # Never attach a service role: the stack would keep it for good.
+              - Effect: Deny
+                Action: cloudformation:UpdateStack
+                Resource: '*'
+                Condition:
+                  'Null':
+                    'cloudformation:RoleArn': 'false'
+              - Effect: Allow
+                Action:
+                  - ecs:DescribeServices
+                  - ecs:UpdateService
+                  - ecs:ListServiceDeployments
+                  - ecs:DescribeServiceDeployments
+                  - ecs:StopServiceDeployment
+                  - ecs:ListTagsForResource
+                  - ecs:TagResource
+                  - ecs:UntagResource
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/${ECSCluster}/*'
+                  - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service-deployment/${ECSCluster}/*'
+              - Effect: Allow
+                Action:
+                  - ecs:RegisterTaskDefinition
+                  - ecs:ListTagsForResource
+                  - ecs:TagResource
+                  - ecs:UntagResource
+                Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/prism-*'
+              # These two have no resource-level permissions.
+              - Effect: Allow
+                Action:
+                  - ecs:DeregisterTaskDefinition
+                  - ecs:DescribeTaskDefinition
+                Resource: '*'
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource:
+                  - !GetAtt ECSTaskExecutionRole.Arn
+                  - !GetAtt ECSTaskRole.Arn
+                Condition:
+                  StringEquals:
+                    'iam:PassedToService': ecs-tasks.amazonaws.com
+              # Read-only: CloudFormation looks these up with the caller's
+              # permissions when it rebuilds the task definitions and services. It
+              # needs fewer today, but AWS declares all of them.
+              - Effect: Allow
+                Action:
+                  - iam:GetRole
+                  - iam:GetRolePolicy
+                  - iam:ListRolePolicies
+                  - iam:ListAttachedRolePolicies
+                Resource:
+                  - !GetAtt ECSTaskExecutionRole.Arn
+                  - !GetAtt ECSTaskRole.Arn
+              - Effect: Allow
+                Action: rds:DescribeDBClusters
+                Resource: !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:cluster:${AuroraCluster}'
+              - Effect: Allow
+                Action:
+                  - servicediscovery:GetNamespace
+                  - servicediscovery:ListTagsForResource
+                Resource: !GetAtt ServiceDiscoveryNamespace.Arn
+              # For the stack's outputs. No resource-level permissions.
+              - Effect: Allow
+                Action:
+                  - elasticloadbalancing:DescribeLoadBalancers
+                  - elasticloadbalancing:DescribeLoadBalancerAttributes
+                  - elasticloadbalancing:DescribeCapacityReservation
+                  - elasticloadbalancing:DescribeTags
+                Resource: '*'
+              # For stacks with rollback alarms or notification topics.
+              - Effect: Allow
+                Action: cloudwatch:DescribeAlarms
+                Resource: '*'
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Sub 'arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:*'
+                Condition:
+                  'ForAnyValue:StringEquals':
+                    'aws:CalledVia': cloudformation.amazonaws.com
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:PutParameter
+                Resource: !Sub ['arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/prism/upgrader/${Id}/*', { Id: !Select [2, !Split ['/', !Ref AWS::StackId]] }]
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub '${UpgraderLogGroup.Arn}'
+
+  UpgraderLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: UpgraderEnabled
+    Properties:
+      LogGroupName: !Sub '/prism/${AWS::StackName}/upgrader'
+      RetentionInDays: 365
+
+  UpgraderFunction:
+    Type: AWS::Lambda::Function
+    Condition: UpgraderEnabled
+    Properties:
+      Description: Upgrades Prism by changing the version this stack runs. Admins can turn automatic upgrades off in the console.
+      Runtime: nodejs24.x
+      Handler: index.handler
+      Timeout: 60
+      MemorySize: 256
+      Role: !GetAtt UpgraderRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref UpgraderLogGroup
+      Environment:
+        Variables:
+          STACK_ID: !Ref AWS::StackId
+          # The stack's own id, so that a new stack of the same name starts clean.
+          PARAMETER_PREFIX: !Sub ['/prism/upgrader/${Id}', { Id: !Select [2, !Split ['/', !Ref AWS::StackId]] }]
+          PRISM_STACK_VERSION: '3.3.0'
+          RELEASE_PUBLIC_KEYS: 'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEccRtF8LMlSU5f6vc/x2ypXGQL0e2dGVekg14bpzen9u7vfz/636gGbikopoKmsuXQg+qtz7dlbUIYG8guhm6iQ==,MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE/ElZhKBQ9QIAo3Bhtph9ry0VilylqjcRbP55rR0NklE+Spb+ldH15IDSLNL9lc82WQbSkx3uKttsKKSa1gR93A=='
+      Code:
+        ZipFile: |
+          // BEGIN UPGRADER
+          'use strict';
+          // Prism upgrader. Runs in the customer's account and changes one thing: which
+          // Prism release its own stack runs. The caller can only name a version;
+          // everything else comes from the signed release list.
+          const crypto = require('crypto');
+
+          const LIST_URL = 'https://ck-prism-console-feed.s3.ap-south-1.amazonaws.com/prism-upgrades.json';
+          const IMAGES = ['prism-fe', 'prism-be', 'prism-proxy', 'prism-keywrap', 'prism-scim', 'prism-cli-broker'];
+          const DAY = 86400000;
+          const GO_BACK_DAYS = 7;
+          const START_GRACE = 120000; // how long AWS may take to show an update it accepted
+          const LOCK_TIME = 90000; // longer than the function can run
+          const READY = ['CREATE_COMPLETE', 'UPDATE_COMPLETE', 'UPDATE_ROLLBACK_COMPLETE', 'IMPORT_COMPLETE', 'IMPORT_ROLLBACK_COMPLETE'];
+
+          class Refused extends Error {}
+
+          function parse(v) {
+            const m = typeof v === 'string' && /^(\d+)\.(\d+)\.(\d+)$/.exec(v);
+            if (!m) throw new Refused('not a release version');
+            return m.slice(1).map(Number);
+          }
+
+          function compare(a, b) {
+            const x = parse(a);
+            const y = parse(b);
+            for (let i = 0; i < 3; i += 1) if (x[i] !== y[i]) return x[i] - y[i];
+            return 0;
+          }
+
+          const isRelease = (v) => typeof v === 'string' && /^\d+\.\d+\.\d+$/.test(v);
+
+          // The keys are in order: once a list signed with a later key was seen, the
+          // earlier keys no longer count. That is how a stolen key is retired.
+          // The serial is the time of signing, in seconds. An older list, correctly
+          // signed, could hide a withdrawal; one from the future would block every later one.
+          function openList(doc, keys, state, now) {
+            const text = doc && typeof doc.payload === 'string' && typeof doc.signature === 'string';
+            const payload = Buffer.from(text ? doc.payload : '', 'base64');
+            const signature = Buffer.from(text ? doc.signature : '', 'base64');
+            const key = keys.findIndex((k) => k && crypto.verify('sha256', payload, k, signature));
+            if (key < 0) throw new Refused('the release list signature is not valid');
+            if (key < state.key) throw new Refused('the release list is signed with a retired key');
+            const list = JSON.parse(payload.toString('utf8'));
+            if (list.schema !== 1 || !Number.isSafeInteger(list.serial) || !Array.isArray(list.releases)
+              || !list.releases.every((r) => r && isRelease(r.version) && isRelease(r.required_stack)
+                && (r.minimum_version === undefined || isRelease(r.minimum_version)))) {
+              throw new Refused('the release list is malformed');
+            }
+            if (list.serial * 1000 > now + DAY) throw new Refused('the release list is dated in the future');
+            // A later key outranks the earlier one, whatever date that one signed.
+            if (key === state.key && list.serial < state.serial) throw new Refused('the release list is older than one already seen');
+            list.releases.sort((a, b) => compare(a.version, b.version));
+            return { ...list, key };
+          }
+
+          // Releases this install can move to without human work, oldest first. It stops
+          // at the first release that needs work, because every later one contains it. A
+          // withdrawn release still counts for that: its changes are in the later ones.
+          function reachable(list, current, stackVersion) {
+            const out = [];
+            const [oldest] = list.releases;
+            // What came between this version and the oldest listed one is unknown.
+            if (oldest && compare(oldest.version, current) > 0) return { releases: out, blockedBy: oldest.version, reason: 'list_too_short' };
+            for (const r of list.releases) {
+              if (compare(r.version, current) <= 0) continue;
+              // Only an explicit false counts: a release without marks is left to a person.
+              if (r.database_change !== false) return { releases: out, blockedBy: r.version, reason: 'database_change' };
+              if (r.stack_change !== false || compare(r.required_stack, stackVersion) > 0) {
+                return { releases: out, blockedBy: r.version, reason: 'stack_change' };
+              }
+              // This release, and so every later one, needs an earlier one installed first.
+              if (r.minimum_version && compare(current, r.minimum_version) < 0) {
+                if (out.some((x) => compare(x.version, r.minimum_version) >= 0)) break;
+                return { releases: out, blockedBy: r.version, reason: 'minimum_version' };
+              }
+              if (r.withdrawn === false) out.push(r);
+            }
+            return { releases: out, blockedBy: null, reason: null };
+          }
+
+          // What a person has to install: the first release from the blocker on that isn't
+          // withdrawn. Also the newest one, and whether they miss security fixes until then.
+          function waiting(list, blocker) {
+            const left = blocker ? list.releases.filter((r) => r.withdrawn === false && compare(r.version, blocker) >= 0) : [];
+            if (!left.length) return { blockedBy: null, latest: null, latestSecurity: false };
+            return { blockedBy: left[0].version, latest: left[left.length - 1].version, latestSecurity: left.some((r) => r.security === true) };
+          }
+
+          function checkSettings(s) {
+            if (!s || typeof s.automatic !== 'boolean') throw new Refused('invalid settings');
+            return { automatic: s.automatic };
+          }
+
+          // Automatic upgrades must not return to a version that failed or was left.
+          function skip(state, version) {
+            if (!state.failed.includes(version)) state.failed.push(version);
+          }
+
+          // What became of the last upgrade. CloudFormation finishes long after the
+          // function has ended, so the result is read on the next run or status call.
+          function settle(state, stack, now) {
+            const last = state.last;
+            if (!last || last.result !== 'running' || stack.status.endsWith('_IN_PROGRESS')) return false;
+            if (stack.updatedAt === last.stackUpdatedAt) { // the stack hasn't changed since before the upgrade
+              if (now - last.startedAt < START_GRACE) return false;
+              state.last = last.previous; // it never started
+              return true;
+            }
+            delete last.previous;
+            // The version comes before the rollback status: a rollback with the new version
+            // in place undid some later change, not this upgrade.
+            if (stack.status.endsWith('_FAILED')) last.result = 'stuck';
+            else if (stack.version === last.to) last.result = 'succeeded';
+            else if (stack.status === 'UPDATE_ROLLBACK_COMPLETE') last.result = 'failed';
+            else last.result = 'superseded'; // someone changed the stack by hand
+            const left = last.result === 'superseded' && isRelease(stack.version) && compare(stack.version, last.to) < 0;
+            if (last.result === 'failed' || last.result === 'stuck' || left) skip(state, last.to);
+            if (last.result === 'succeeded') {
+              state.goBack = last.trigger === 'go_back' ? null
+                : { from: last.to, to: last.from, startedAt: last.startedAt, stackVersion: last.stackVersion };
+            }
+            return true;
+          }
+
+          // The stack moved to an older version, by hand or with Go back. Automatic
+          // upgrades must not undo that, so the version they left counts as one to skip.
+          function noticeDowngrade(state, stack) {
+            if (!READY.includes(stack.status) || stack.version === state.version || !isRelease(stack.version)) return false;
+            if (isRelease(state.version) && compare(stack.version, state.version) < 0) skip(state, state.version);
+            state.version = stack.version;
+            return true;
+          }
+
+          // The share of installs that take a release automatically, which one is in it
+          // being fixed per stack and version. Without a number everyone does; 0 leaves
+          // the release to the admins.
+          function inRollout(r, stackId) {
+            if (r.automatic_percent === undefined) return true;
+            const bucket = crypto.createHash('sha256').update(`${stackId} ${r.version}`).digest().readUInt32BE(0) % 100;
+            return typeof r.automatic_percent === 'number' && bucket < r.automatic_percent;
+          }
+
+          // What an automatic upgrade may install: only releases newer than every one that
+          // failed or was left, since the ones before it were passed over with it. A
+          // version we took off the list no longer counts.
+          function automaticTarget(list, releases, failed, stackId) {
+            const skipped = failed.filter((v) => list.releases.some((r) => r.version === v));
+            const due = releases.filter((r) => inRollout(r, stackId) && skipped.every((v) => compare(r.version, v) > 0));
+            return due.length ? due[due.length - 1] : null;
+          }
+
+          // The release Go back installs. Not across a database change, a withdrawal or a
+          // stack update made since.
+          function goBackTarget(state, list, stack, stackVersion, now) {
+            const g = state.goBack;
+            if (!g || g.from !== stack.version || g.stackVersion !== stackVersion || now - g.startedAt >= GO_BACK_DAYS * DAY) return null;
+            const crossed = list.releases.filter((r) => compare(r.version, g.to) > 0 && compare(r.version, g.from) <= 0);
+            if (!crossed.some((r) => r.version === g.from) || crossed.some((r) => r.database_change !== false)) return null;
+            return list.releases.find((r) => r.version === g.to && r.withdrawn === false) || null;
+          }
+
+          // The console shows a refusal as it is, so an outage of the release list or
+          // Docker Hub must be one, not a crash.
+          async function reach(what, ask) {
+            try {
+              return await ask();
+            } catch (e) {
+              console.log(JSON.stringify({ unreachable: what, error: e.message }));
+              throw new Refused(`${what} can't be reached right now, try again later`);
+            }
+          }
+
+          function createHandler(d) {
+            // One run at a time may change the state. Every write of the lock gets the next
+            // version number from AWS, so of two runs that saw it free, only the first one
+            // gets the number it expects. A run that crashed loses the lock after a while.
+            async function locked(work) {
+              const seen = await d.readLock();
+              const free = !seen || !(seen.until > d.now());
+              if (!free || (await d.writeLock(d.now() + LOCK_TIME, !seen)) !== (seen ? seen.version + 1 : 1)) {
+                throw new Refused('another request is being handled, try again in a minute');
+              }
+              try {
+                return await work();
+              } finally {
+                await d.writeLock(0).catch((e) => console.log(JSON.stringify({ unlock: e.message })));
+              }
+            }
+
+            // The state, brought up to date with what the stack shows.
+            async function current(stack) {
+              const state = { serial: 0, key: 0, version: null, failed: [], last: null, goBack: null, ...(await d.loadState()) };
+              const settled = settle(state, stack, d.now());
+              return { state, changed: noticeDowngrade(state, stack) || settled };
+            }
+
+            async function start(state, stack, release, trigger) {
+              const found = await reach('Docker Hub', () => Promise.all(IMAGES.map((image) => d.hubDigest(image, release.version))));
+              IMAGES.forEach((image, i) => {
+                const want = release.digests && release.digests[image];
+                if (!want || found[i] !== want) throw new Refused(`${image}:${release.version} is not the image that was released`);
+              });
+              // Saved first: an upgrade AWS started but nobody recorded would be tried
+              // again and again after a failure.
+              const previous = state.last;
+              state.last = {
+                from: stack.version, to: release.version, startedAt: d.now(), trigger, result: 'running',
+                stackVersion: d.stackVersion, stackUpdatedAt: stack.updatedAt, previous,
+              };
+              await d.saveState(state);
+              try {
+                await d.updateStack(stack, release);
+              } catch (e) {
+                const code = e.$metadata && e.$metadata.httpStatusCode;
+                const busy = /_IN_PROGRESS/.test(e.message);
+                const now = await d.describeStack().catch(() => null);
+                // Undone only when it is sure that this upgrade didn't start: AWS refused it,
+                // or someone's own update of the stack came first. Otherwise AWS may have
+                // accepted it although the answer was lost, and settle finds out.
+                const other = now && now.status === 'UPDATE_IN_PROGRESS' && now.updatedAt !== stack.updatedAt && now.version !== release.version;
+                if (other || (code >= 400 && code < 500 && !busy)) {
+                  state.last = previous;
+                  await d.saveState(state);
+                }
+                if (busy || other) throw new Refused('another update has just started');
+                throw e;
+              }
+            }
+
+            async function run(event) {
+              // First, and without the rest: turning automatic upgrades off must always work.
+              if (event.action === 'configure') {
+                const settings = { ...checkSettings(event.settings), changedAt: d.now() };
+                await d.saveSettings(settings);
+                return { settings };
+              }
+              if (event.action !== 'status') return locked(() => act(event));
+              return act(event);
+            }
+
+            async function act(event) {
+              // Kept apart from the state, so that a run saving its state at the same moment
+              // can't turn automatic upgrades back on.
+              const settings = { automatic: true, ...(await d.loadSettings()) };
+              const stack = await d.describeStack();
+              const { state, changed } = await current(stack);
+              if (changed && event.action !== 'status') await d.saveState(state);
+              if (changed && event.action === 'status') {
+                // What status found is kept if nothing else is running, and found again later if not.
+                await locked(async () => {
+                  const again = await d.describeStack();
+                  await d.saveState((await current(again)).state);
+                }).catch((e) => console.log(JSON.stringify({ notSaved: e.message })));
+              }
+
+              // During an update AWS already reports the new version, so nothing below
+              // could be judged correctly.
+              if (event.action !== 'status') {
+                if (!READY.includes(stack.status)) throw new Refused('the stack is busy or needs attention');
+                if (state.last && state.last.result === 'running') throw new Refused('another update has just started');
+              }
+
+              const about = {
+                current: stack.version, stackVersion: d.stackVersion, stackStatus: stack.status, settings, last: state.last,
+              };
+              let list;
+              let can;
+              try {
+                list = openList(await reach('the release list', d.fetchList), d.publicKeys, state, d.now());
+                can = reachable(list, stack.version, d.stackVersion);
+              } catch (e) {
+                // The console still needs the setting and the last result.
+                if (event.action === 'status') {
+                  return {
+                    ...about, available: null, blockedBy: null, blockedReason: null, latest: null, latestSecurity: false, goBackTo: null,
+                    automaticNext: null, currentWithdrawn: false, listSignedAt: null, listError: e.message,
+                  };
+                }
+                throw e;
+              }
+              const newest = can.releases[can.releases.length - 1] || null;
+              const next = automaticTarget(list, can.releases, state.failed, d.stackId);
+              const back = goBackTarget(state, list, stack, d.stackVersion, d.now());
+
+              if (event.action === 'status') {
+                const left = waiting(list, can.blockedBy);
+                return {
+                  ...about, available: newest && newest.version, ...left, blockedReason: left.blockedBy && can.reason,
+                  goBackTo: back && back.version,
+                  automaticNext: next && next.version, // what the next check installs, if automatic is on
+                  currentWithdrawn: list.releases.some((r) => r.version === stack.version && r.withdrawn !== false),
+                  listSignedAt: list.serial * 1000, listError: null,
+                };
+              }
+              if (list.serial > state.serial || list.key > state.key) {
+                Object.assign(state, { serial: list.serial, key: list.key });
+                await d.saveState(state);
+              }
+              if (event.action === 'upgrade') {
+                const release = can.releases.find((r) => r.version === event.version);
+                if (!release) throw new Refused('this version cannot be installed from here');
+                await start(state, stack, release, 'admin');
+                return { started: release.version };
+              }
+              if (event.action === 'go_back') {
+                if (!back) throw new Refused('there is no version to go back to');
+                await start(state, stack, back, 'go_back');
+                return { started: back.version };
+              }
+              if (event.action === 'tick') {
+                if (settings.automatic !== true) return { skipped: 'automatic upgrades are off' };
+                if (!next) return { skipped: 'nothing to install' };
+                await start(state, stack, next, 'automatic');
+                return { started: next.version };
+              }
+              throw new Refused('unknown action');
+            }
+
+            return async (event) => {
+              const action = event && event.action;
+              try {
+                const result = await run(event || {});
+                console.log(JSON.stringify({ action, result }));
+                return { ok: true, ...result };
+              } catch (e) {
+                console.log(JSON.stringify({ action, error: e.message }));
+                if (e instanceof Refused) return { ok: false, error: e.message };
+                throw e;
+              }
+            };
+          }
+
+          function awsDeps() {
+            const cfn = require('@aws-sdk/client-cloudformation');
+            const ssm = require('@aws-sdk/client-ssm');
+            const cf = new cfn.CloudFormationClient({});
+            const store = new ssm.SSMClient({});
+            const { STACK_ID, PARAMETER_PREFIX, PRISM_STACK_VERSION, RELEASE_PUBLIC_KEYS } = process.env;
+            const get = async (url, options) => {
+              const res = await fetch(url, { ...options, signal: AbortSignal.timeout(10000) });
+              if (!res.ok) throw new Error(`HTTP ${res.status} from ${new URL(url).host}`);
+              return res;
+            };
+            const load = async (name) => {
+              try {
+                return JSON.parse((await store.send(new ssm.GetParameterCommand({ Name: `${PARAMETER_PREFIX}/${name}` }))).Parameter.Value);
+              } catch (e) {
+                if (e.name === 'ParameterNotFound') return {};
+                if (e instanceof SyntaxError) throw new Refused(`the saved ${name} can't be read, delete ${PARAMETER_PREFIX}/${name} in Parameter Store`);
+                throw e;
+              }
+            };
+            const save = (name, value) => store.send(new ssm.PutParameterCommand({
+              Name: `${PARAMETER_PREFIX}/${name}`, Type: 'String', Overwrite: true, Value: JSON.stringify(value),
+            }));
+            return {
+              now: Date.now,
+              stackId: STACK_ID,
+              stackVersion: PRISM_STACK_VERSION,
+              publicKeys: RELEASE_PUBLIC_KEYS.split(',').map((k) => {
+                try {
+                  return crypto.createPublicKey({ key: Buffer.from(k, 'base64'), format: 'der', type: 'spki' });
+                } catch {
+                  return null; // keeps its place, and the other keys go on working
+                }
+              }),
+              fetchList: async () => (await get(LIST_URL, { cache: 'no-store' })).json(),
+              hubDigest: async (image, tag) => {
+                const repo = `cloudkeeperinc/${image}`;
+                const { token } = await (await get(`https://auth.docker.io/token?service=registry.docker.io&scope=repository:${repo}:pull`)).json();
+                const res = await get(`https://registry-1.docker.io/v2/${repo}/manifests/${tag}`, {
+                  method: 'HEAD',
+                  headers: {
+                    Authorization: `Bearer ${token}`,
+                    Accept: 'application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json',
+                  },
+                });
+                return res.headers.get('docker-content-digest');
+              },
+              describeStack: async () => {
+                const s = (await cf.send(new cfn.DescribeStacksCommand({ StackName: STACK_ID }))).Stacks[0];
+                const names = s.Parameters.map((p) => p.ParameterKey);
+                const version = s.Parameters.find((p) => p.ParameterKey === 'PrismVersion');
+                if (!version) throw new Refused('this stack has no PrismVersion parameter');
+                return { status: s.StackStatus, version: version.ParameterValue, names, updatedAt: (s.LastUpdatedTime || s.CreationTime).getTime() };
+              },
+              updateStack: (stack, release) => cf.send(new cfn.UpdateStackCommand({
+                StackName: STACK_ID,
+                UsePreviousTemplate: true,
+                Capabilities: ['CAPABILITY_IAM', 'CAPABILITY_NAMED_IAM', 'CAPABILITY_AUTO_EXPAND'],
+                Parameters: stack.names.map((n) => (n === 'PrismVersion'
+                  ? { ParameterKey: n, ParameterValue: release.version }
+                  : { ParameterKey: n, UsePreviousValue: true })),
+              })),
+              loadState: () => load('state'),
+              saveState: (state) => save('state', { ...state, failed: state.failed.slice(-20) }),
+              readLock: async () => {
+                try {
+                  const p = (await store.send(new ssm.GetParameterCommand({ Name: `${PARAMETER_PREFIX}/lock` }))).Parameter;
+                  return { until: Number(p.Value), version: p.Version };
+                } catch (e) {
+                  if (e.name === 'ParameterNotFound') return null;
+                  throw e;
+                }
+              },
+              // The new version number, or null when the first lock was made by another run.
+              writeLock: async (until, first) => {
+                try {
+                  return (await store.send(new ssm.PutParameterCommand({
+                    Name: `${PARAMETER_PREFIX}/lock`, Type: 'String', Overwrite: !first, Value: String(until),
+                  }))).Version;
+                } catch (e) {
+                  if (first && e.name === 'ParameterAlreadyExists') return null;
+                  throw e;
+                }
+              },
+              loadSettings: () => load('settings'),
+              saveSettings: (settings) => save('settings', settings),
+            };
+          }
+
+          let handler;
+          exports.handler = (event) => {
+            handler = handler || createHandler(awsDeps());
+            return handler(event);
+          };
+          exports.createHandler = createHandler;
+          exports.IMAGES = IMAGES;
+          // END UPGRADER
+
+  # The next check comes within 30 minutes anyway.
+  UpgraderNoRetries:
+    Type: AWS::Lambda::EventInvokeConfig
+    Condition: UpgraderEnabled
+    Properties:
+      FunctionName: !Ref UpgraderFunction
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 0
+
+  # The backend may call the function and nothing more. A resource of its own,
+  # because ECSTaskRole can't refer to a function whose role refers to it.
+  UpgraderInvokePolicy:
+    Type: AWS::IAM::RolePolicy
+    Condition: UpgraderEnabled
+    Properties:
+      RoleName: !Ref ECSTaskRole
+      PolicyName: InvokeUpgrader
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: lambda:InvokeFunction
+            Resource: !GetAtt UpgraderFunction.Arn
+
+  UpgraderScheduleRole:
+    Type: AWS::IAM::Role
+    Condition: UpgraderEnabled
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                'aws:SourceAccount': !Ref AWS::AccountId
+      Policies:
+        - PolicyName: InvokeUpgrader
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt UpgraderFunction.Arn
+
+  UpgraderSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: UpgraderEnabled
+    Properties:
+      Description: Lets Prism check for an automatic upgrade every 30 minutes
+      ScheduleExpression: rate(30 minutes)
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      Target:
+        Arn: !GetAtt UpgraderFunction.Arn
+        RoleArn: !GetAtt UpgraderScheduleRole.Arn
+        Input: '{"action":"tick"}'
+        RetryPolicy:
+          MaximumRetryAttempts: 0
+
+  # ===========================================================================
   # ECS TASK DEFINITIONS
   # ===========================================================================
   FrontendTaskDefinition:
@@ -1147,6 +1820,8 @@ Resources:
               Name: admin-port
               AppProtocol: http
           Environment:
+            - Name: UPGRADER_FUNCTION_NAME
+              Value: !If [UpgraderEnabled, !Ref UpgraderFunction, '']
             - Name: AWS_REGION
               Value: !Ref AWS::Region
             - Name: PORT
@@ -1179,6 +1854,9 @@ Resources:
               Value: !Ref AWSSwitchRoleName
             - Name: SCIM_BASE_URL
               Value: http://scim:9090
+            # Set by prism-release when it publishes a new stack version.
+            - Name: PRISM_STACK_VERSION
+              Value: '3.3.0'
             - Name: OPS_SERVICE_URL
               Value: !Sub 'https://ops.prism.cloudkeeper.com'
             - Name: JIT_PORTAL_BASE_URL
